@@ -16,6 +16,7 @@ from ..engine.director import ActorState, choose_pose, compose_complex_image
 from ..engine.emotion import EM_SHOUT
 from ..engine.balloon_layout import BalloonState, Rect, get_balloon_rect, layout_balloon as layout_balloon_state
 from ..engine.emotion import EmotionResult, infer_emotion
+from ..engine.textlayout import break_into_lines, CFontInfo, draw_formatted_text, FontInfo as TLFontInfo
 from ..engine.ordering import BodyRecord, Historesis, order_avatars, update_historesis
 from .canvas import PILCanvas
 
@@ -50,14 +51,13 @@ from ..models import Message, Panel, Strip
 def _load_font(size: int, canvas: PILCanvas | None = None):
     fp = get_font_path()
     c = canvas or PILCanvas.create(1, 1)
-    if fp:
-        try:
-            return c.load_font(str(fp), size=size)
-        except Exception:
-            log.exception("Failed to load bundled font %s", fp)
-            raise
-    log.warning("No bundled font found; using default font")
-    return c.load_font(None, size=size)
+    if not fp:
+        raise RuntimeError("Bundled Comic Sans font not found (no fallback; original metrics require bundled font)")
+    try:
+        return c.load_font(str(fp), size=size)
+    except Exception:
+        log.exception("Failed to load bundled font %s", fp)
+        raise
 
 
 def _text_wrap(canvas, text: str, font, max_width: int) -> List[str]:
@@ -137,49 +137,10 @@ class Balloon:
     mode: str = 'say'
     route_left: int = 0
     route_right: int = 0
-
-
-def layout_balloon(draw: ImageDraw.ImageDraw, text: str, font, anchor_x: int, anchor_y: int, panel_w: int, panel_h: int, prefer_left: bool, is_shout: bool=False) -> Balloon:
-    max_text_w = max(80, min(320, panel_w // 2 - 20))
-    lines = _text_wrap(draw, text, font, max_text_w)
-    tw, th, line_h = _measure_lines(draw, lines, font)
-    pad_x, pad_y = 14, 10
-    bw = tw + pad_x*2
-    bh = th + pad_y*2
-    # position above anchor
-    bx = anchor_x - bw // 2
-    by = anchor_y - bh - 40
-    # clamp
-    if bx < 8: bx = 8
-    if bx + bw > panel_w - 8: bx = panel_w - 8 - bw
-    if by < 8: by = 8
-    # tail points down toward anchor
-    tail_x = max(bx + 20, min(bx + bw - 20, anchor_x))
-    tail_y = anchor_y - 8
-    return Balloon(text=text, speaker='', x=bx, y=by, w=bw, h=bh, tail_x=tail_x, tail_y=tail_y, tail_dir='down-left' if prefer_left else 'down-right', is_shout=is_shout)
-
-
-def _catmull_rom_to_bezier(points, steps=8, closed=True):
-    """Simple smooth curve approximation for cloud outline (CBWoodring-style)."""
-    if len(points) < 2:
-        return points
-    pts = list(points)
-    if closed:
-        pts = [pts[-1]] + pts + pts[:2]
-    else:
-        pts = [pts[0]] + pts + pts[-1]
-    out = []
-    for i in range(len(pts)-3):
-        p0,p1,p2,p3 = pts[i], pts[i+1], pts[i+2], pts[i+3]
-        for s in range(steps):
-            t = s/steps
-            t2=t*t; t3=t2*t
-            x = 0.5*((2*p1[0]) + (-p0[0]+p2[0])*t + (2*p0[0]-5*p1[0]+4*p2[0]-p3[0])*t2 + (-p0[0]+3*p1[0]-3*p2[0]+p3[0])*t3)
-            y = 0.5*((2*p1[1]) + (-p0[1]+p2[1])*t + (2*p0[1]-5*p1[1]+4*p2[1]-p3[1])*t2 + (-p0[1]+3*p1[1]-3*p2[1]+p3[1])*t3)
-            out.append((x,y))
-    if not closed and points:
-        out.append(points[-1])
-    return out
+    # GDI-SPECIFIC: DrawFormattedText/URL hit-test result (CDWordArray link ranges).
+    url_hits: list = field(default_factory=list)
+    # Original-shaped geometry (ComputeCloudBBox/GetCloudBBox trueBox in panel coords).
+    true_box: tuple | None = None
 
 
 def _cloud_points(x, y, w, h, wobble=0.12, seed=0):
@@ -225,6 +186,9 @@ def _build_format_info(canvas, lines, font, x, y, w, h):
     return fi
 
 
+# GDI-SPECIFIC (original drawing): Comic Chat drew balloons/text via Win32 GDI (CDC/CPen/CBrush/
+# BeginPath/EndPath/StrokeAndFillPath, dashed pens, nimbus pen, TextOut/DrawFormattedText).
+# This renderer draws the same logical shapes with PIL primitives via the Canvas backend.
 def draw_balloon(canvas_or_img, balloon_or_draw=None, font_or_balloon=None, font=None) -> None:
     # Canvas API: draw_balloon(canvas, balloon, font)
     # Legacy API:  draw_balloon(img, draw, balloon, font)
@@ -258,21 +222,30 @@ def draw_balloon(canvas_or_img, balloon_or_draw=None, font_or_balloon=None, font
         text = text.upper()
     except Exception:
         pass
-    lines = _text_wrap(draw, text, font, max(10, w-28))
-    _, th, line_h = _measure_lines(draw, lines, font)
+    # GDI-SPECIFIC: original used CFontInfo (TEXTMETRIC/logfont metrics) + BreakIntoLines/FormatInfo.
+    fontI_c = CFontInfo.from_canvas_font(draw, font)
+    line_h = max(1, fontI_c.lineHeight)
+    fi_layout = break_into_lines(draw, font, max(10, w-28), text)
+    lines = list(fi_layout.rgszStarts) if fi_layout.rgszStarts else [""]
+    # keep FormatInfo widths/offsets for draw/hit-test; compute height from GDI-like lineHeight
+    th = line_h * max(1, len(lines))
 
     if balloon.is_think:
         # CBWoodringThink-style: normal cloud + tail shape, then thought bubbles
         try:
             fi = _build_format_info(draw, lines, font, x, y, w, h)
-            fontI = FontInfoLike(lineHeight=line_h, topOffset=0, baseAdd=0)
+            fontI = FontInfoLike(lineHeight=line_h, topOffset=fontI_c.topOffset, baseAdd=fontI_c.baseAdd)
             route_left = balloon.route_left if (balloon.route_left or balloon.route_right) else x + w//4
             route_right = balloon.route_right if (balloon.route_left or balloon.route_right) else x + 3*w//4
             pts = build_normal_balloon_shape(fi, fontI, tail_tip=tail_tip, bbox_left=x, bbox_top=y, speaker_arrow_x=balloon.tail_x, route_left=route_left, route_right=route_right)
         except Exception:
             log.exception("Woodring think cloud generation failed (no fallback; original algorithm required)")
             raise
-        draw.polygon(pts, fill='white', outline='black')
+        # GDI-SPECIFIC: original used white "nimbus" pen + black pen/path stroke (GDI paths).
+        # Normal cloud body (same as normal) + thought bubbles to speaker.
+        draw.polygon(pts, fill='white')
+        draw.line(pts + [pts[0]], fill='white', width=4, joint='curve')
+        draw.line(pts + [pts[0]], fill='black', width=2, joint='curve')
         bx = balloon.tail_x
         by = y + h
         for r, offy, offx in [(7, 10, 0), (5, 24, -4), (3, 36, -8)]:
@@ -284,42 +257,95 @@ def draw_balloon(canvas_or_img, balloon_or_draw=None, font_or_balloon=None, font
         # CBWoodringWhisper-style: normal woodring shape, dashed outline
         try:
             fi = _build_format_info(draw, lines, font, x, y, w, h)
-            fontI = FontInfoLike(lineHeight=line_h, topOffset=0, baseAdd=0)
+            fontI = FontInfoLike(lineHeight=line_h, topOffset=fontI_c.topOffset, baseAdd=fontI_c.baseAdd)
             route_left = balloon.route_left if (balloon.route_left or balloon.route_right) else x + w//4
             route_right = balloon.route_right if (balloon.route_left or balloon.route_right) else x + 3*w//4
             pts = build_normal_balloon_shape(fi, fontI, tail_tip=tail_tip, bbox_left=x, bbox_top=y, speaker_arrow_x=balloon.tail_x, route_left=route_left, route_right=route_right)
         except Exception:
             log.exception("Woodring whisper cloud generation failed (no fallback; original algorithm required)")
             raise
-        # nimbus-style underpaint then dashed stroke (original: nimbusPen + StrokeAndFillPath, then Dash)
-        draw.polygon(pts, fill='white', outline='white')
+        # GDI-SPECIFIC: original whisper used dashed GDI pen (byteDashed/nimbusPen + StrokeAndFillPath).
+        # Original: nimbus (thick white) then dashed black stroke.
+        draw.polygon(pts, fill='white')
         draw.line(pts + [pts[0]], fill='white', width=4, joint='curve')
-        for i in range(0, len(pts) - 1, 6):
+        dash = 10
+        gap = 6
+        # dashed stroke along polygon edges
+        for i in range(len(pts)):
             p1 = pts[i]
-            p2 = pts[min(i + 3, len(pts) - 1)]
-            draw.line([p1, p2], fill='black', width=1)
+            p2 = pts[(i + 1) % len(pts)]
+            x1,y1 = p1; x2,y2 = p2
+            dx,dy = x2-x1, y2-y1
+            seglen = math.hypot(dx,dy)
+            if seglen <= 0:
+                continue
+            ux,uy = dx/seglen, dy/seglen
+            pos = 0.0
+            draw_on = True
+            step = dash
+            while pos < seglen:
+                npos = min(seglen, pos + (dash if draw_on else gap))
+                if draw_on:
+                    ax,ay = x1+ux*pos, y1+uy*pos
+                    bx_,by_ = x1+ux*npos, y1+uy*npos
+                    draw.line([(ax,ay),(bx_,by_)], fill='black', width=1)
+                pos = npos
+                draw_on = not draw_on
     else:
         # CBWoodringNormal-style: ported CBeta cloud geometry with tail break/arcs
         try:
             fi = _build_format_info(draw, lines, font, x, y, w, h)
-            fontI = FontInfoLike(lineHeight=line_h, topOffset=0, baseAdd=0)
+            fontI = FontInfoLike(lineHeight=line_h, topOffset=fontI_c.topOffset, baseAdd=fontI_c.baseAdd)
             route_left = balloon.route_left if (balloon.route_left or balloon.route_right) else x + w//4
             route_right = balloon.route_right if (balloon.route_left or balloon.route_right) else x + 3*w//4
             pts = build_normal_balloon_shape(fi, fontI, tail_tip=tail_tip, bbox_left=x, bbox_top=y, speaker_arrow_x=balloon.tail_x, route_left=route_left, route_right=route_right)
             if len(pts) < 3:
                 raise ValueError("empty woodring spline")
-            draw.polygon(pts, fill='white', outline='black')
+            # Original: white nimbus under-stroke then black stroke/fill.
+            draw.polygon(pts, fill='white')
+            draw.line(pts + [pts[0]], fill='white', width=4, joint='curve')
+            draw.line(pts + [pts[0]], fill='black', width=2, joint='curve')
         except Exception:
             log.exception("Woodring normal cloud generation failed (no fallback; original algorithm required)")
             raise
 
-    # text
+    # Original ComputeCloudBBox/GetCloudBBox: true cloud bbox from spline points.
+    pts_local = locals().get('pts')
+    if pts_local:
+        xs = [p[0] for p in pts_local]
+        ys = [p[1] for p in pts_local]
+        balloon.true_box = (int(min(xs)), int(min(ys)), int(max(xs)), int(max(ys)))
+        # Original: balloon->GetCloudBBox(&balloon->m_routeRgn);
+        balloon.route_left = int(balloon.true_box[0])
+        balloon.route_right = int(balloon.true_box[2])
+
+    # GDI-SPECIFIC: original drew text with CDC::TextOut/DrawFormattedText using CFontInfo metrics
+    # and CDWordArray formatting runs (links/URL hit-test ranges).
     ty = y + max(4, (h - th) // 2)
-    for line in lines:
+    balloon.url_hits = []
+    for li, line in enumerate(lines):
+        line_off = fi_layout.rgiStartOffsets[li] if li < len(fi_layout.rgiStartOffsets) else 0
         bbox = draw.textbbox((0,0), line, font=font)
         tw = bbox[2]-bbox[0]
         tx = x + (w - tw) // 2
-        draw.text((tx, ty), line, font=font, fill='black')
+        line_fmt = None
+        if fi_layout.formatting:
+            # Pull formatting runs for this line (offsets relative to line start).
+            line_fmt = []
+            for r in fi_layout.formatting:
+                ro = int(r.offset) - int(line_off)
+                if 0 <= ro <= len(line):
+                    line_fmt.append(type(r)(offset=ro, format=r.format))
+                elif ro < 0:
+                    # run started before line; keep active format at line start
+                    line_fmt.append(type(r)(offset=0, format=r.format))
+            if not line_fmt:
+                line_fmt = None
+        hits = draw_formatted_text(draw, tx, ty, line, line_fmt, font, fill='black')
+        for hhit in hits:
+            hhit["start"] += line_off
+            hhit["end"] += line_off
+            balloon.url_hits.append(hhit)
         ty += line_h
 
 
@@ -344,18 +370,6 @@ def _pick_avatar_for_speaker(speaker: str, store, assignments: Dict[str, str], r
             return store.get_avatar(cand)
     assignments[key] = names[idx]
     return store.get_avatar(names[idx])
-
-
-def _scale_to_cover(img: Image.Image, w: int, h: int) -> Image.Image:
-    src_w, src_h = img.size
-    if src_w <= 0 or src_h <= 0:
-        return Image.new('RGBA', (w,h), (200,200,200,255))
-    scale = max(w/src_w, h/src_h)
-    nw, nh = int(src_w*scale), int(src_h*scale)
-    resized = img.convert('RGBA').resize((max(1,nw), max(1,nh)), Image.LANCZOS)
-    left = (nw - w)//2
-    top = (nh - h)//2
-    return resized.crop((left, top, left+w, top+h))
 
 
 
@@ -438,14 +452,15 @@ def render_panel_image(messages: List[Message], store, *, background: str | None
         else:
             pose_img, face_anchor = compose_complex_image(choice)
         if pose_img is None:
-            # fallback to any pose
+            # No silent fallback: if pose selection/composition failed, surface error.
             for p in av.poses:
                 pi = get_pose_image(av, p.pose_id)
                 if pi:
                     pose_img = pi
+                    log.warning("Pose selection returned no image for %s; used first decodable pose", st.avatar_name)
                     break
         if pose_img is None:
-            continue
+            raise RuntimeError(f"No decodable pose image for avatar {st.avatar_name}")
         pose_img = pose_img.convert('RGBA')
         if face_anchor is None:
             face_anchor = (pose_img.size[0]//2, pose_img.size[1]//4)
@@ -517,7 +532,6 @@ def render_panel_image(messages: List[Message], store, *, background: str | None
 
     # --- Balloons (ported from panel.cpp layout flow) ---
     free_rect = get_balloon_rect(W, H, has_border=True, border_width=0)
-    states: List[BalloonState] = []
     metas = []
     for mi, m in enumerate(messages):
         k = m.speaker.lower()
@@ -537,30 +551,20 @@ def render_panel_image(messages: List[Message], store, *, background: str | None
         is_action = mode == 'action' or m.action
         # Original CBWoodringNormal capitalizes all balloon text.
         text = (m.text or "").upper()
-        # rough text metrics for layout
-        # (Pillow measurement used below for actual draw)
-        char_w = max(6, font.getbbox('M')[2] - font.getbbox('M')[0]) if hasattr(font, 'getbbox') else 8
+        # Measured text metrics (original used GDI GetTextExtent/AreaEstimate/WidestWord).
         line_h = (font.getbbox('Ay')[3] - font.getbbox('Ay')[1] + 6) if hasattr(font, 'getbbox') else 18
-        text_len = len(text) * char_w
-        area = max(1, text_len * line_h)
-        stt = BalloonState(
-            text=text,
-            speaker_arrow_x=int(anchor[0]),
-            speaker_left=int(anchor[0]-20),
-            speaker_right=int(anchor[0]+20),
-            is_box=is_action,
-            area=area,
-            line_height=line_h,
-            widest_word=max(40, min(text_len, 120)),
-            text_len=text_len,
-        )
-        ok = layout_balloon_state(states + [stt], len(states), free_rect, rng)
-        # layout_balloon_state appends? no - it expects states[index] present; we pass temp list
-        # so do it properly:
-        pass
-        metas.append({'anchor': anchor, 'is_shout': is_shout, 'is_whisper': is_whisper, 'is_think': is_think, 'is_action': is_action, 'text': text, 'speaker': m.speaker, 'mode': mode, 'char_w': char_w, 'line_h': line_h})
+        space_w = max(1, canvas.textbbox((0,0), ' ', font=font)[2] - canvas.textbbox((0,0), ' ', font=font)[0])
+        words = text.split() or ['']
+        widest_word = 0
+        text_len_px = 0
+        for wi, w in enumerate(words):
+            ww = max(0, canvas.textbbox((0,0), w, font=font)[2] - canvas.textbbox((0,0), w, font=font)[0])
+            widest_word = max(widest_word, ww)
+            text_len_px += ww + (space_w if wi else 0)
+        area = max(1, text_len_px * max(1, line_h))
+        metas.append({'anchor': anchor, 'is_shout': is_shout, 'is_whisper': is_whisper, 'is_think': is_think, 'is_action': is_action, 'text': text, 'speaker': m.speaker, 'mode': mode, 'line_h': line_h, 'widest_word': widest_word, 'text_len_px': text_len_px, 'area': area})
 
-    # Proper layout pass
+    # Layout pass (original LayoutBalloons/LayoutBalloon flow)
     states = []
     for meta in metas:
         stt = BalloonState(
@@ -569,13 +573,33 @@ def render_panel_image(messages: List[Message], store, *, background: str | None
             speaker_left=int(meta['anchor'][0]-20),
             speaker_right=int(meta['anchor'][0]+20),
             is_box=meta['is_action'],
-            area=max(1, len(meta['text']) * meta['char_w'] * meta['line_h']),
+            area=meta['area'],
             line_height=meta['line_h'],
-            widest_word=max(40, meta['char_w'] * max((len(w) for w in meta['text'].split() or ['']), default=1)),
-            text_len=len(meta['text']) * meta['char_w'],
+            widest_word=max(40, meta['widest_word']),
+            text_len=meta['text_len_px'],
         )
         states.append(stt)
-        placed = layout_balloon_state(states, len(states)-1, free_rect, rng)
+        placed = layout_balloon_state(states, len(states)-1, free_rect, rng, canvas=canvas, font=font)
+        if placed and not stt.is_box:
+            # Layout-time ComputeInternals/ComputeCloudBBox shape: build spline points and
+            # set route region from true cloud bbox (original GetCloudBBox -> m_routeRgn).
+            try:
+                fontI_c = CFontInfo.from_canvas_font(canvas, font)
+                line_h = max(1, fontI_c.lineHeight)
+                fi_layout = break_into_lines(canvas, font, max(10, (stt.bbox.right - stt.bbox.left) - 28), stt.text)
+                lines = list(fi_layout.rgszStarts) if fi_layout.rgszStarts else [""]
+                fi = _build_format_info(canvas, lines, font, stt.bbox.left, stt.bbox.top, max(40, stt.bbox.right-stt.bbox.left), max(30, stt.bbox.bottom-stt.bbox.top))
+                fontI = FontInfoLike(lineHeight=line_h, topOffset=fontI_c.topOffset, baseAdd=fontI_c.baseAdd)
+                tail_tip = (max(stt.bbox.left + 20, min(stt.bbox.right - 20, int(meta['anchor'][0]))), max(stt.bbox.bottom + 10, int(meta['anchor'][1] - 4)))
+                route_left = stt.route_rgn.left
+                route_right = stt.route_rgn.right
+                pts = build_normal_balloon_shape(fi, fontI, tail_tip=tail_tip, bbox_left=stt.bbox.left, bbox_top=stt.bbox.top, speaker_arrow_x=stt.speaker_arrow_x, route_left=route_left, route_right=route_right)
+                if pts:
+                    xs=[p[0] for p in pts]; ys=[p[1] for p in pts]
+                    stt.route_rgn = Rect(int(min(xs)), int(min(ys)), int(max(xs)), int(max(ys)))
+            except Exception:
+                log.exception("Layout-time balloon trueBox/route computation failed (no fallback; original ComputeInternals required)")
+                raise
         if not placed:
             # ForceFitBalloon (panel.cpp): if only balloon, fit to freeRect and split by height.
             if len(states) == 1:
@@ -588,21 +612,26 @@ def render_panel_image(messages: List[Message], store, *, background: str | None
                     fi_font = FontInfo(lineHeight=max(12, meta['line_h']), continuationWidth=max(8, canvas.textbbox((0,0), '...', font=font)[2]))
                     kept, rest = split_height_plain(canvas, font, fi_font, stt.text, max(40, stt.bbox.right - stt.bbox.left - 28), max(12, stt.bbox.bottom - stt.bbox.top))
                     if rest:
-                        # keep first part in this balloon; remainder is dropped here because
-                        # panel splitting should have happened at AddLine level. Log for parity work.
-                        log.warning("ForceFitBalloon split occurred at render time; remainder should be handled by AddLine retry: %r", rest[:60])
+                        # Original AddLine: keep fitted part, then AddLine(rest...) on next panel.
                         stt.text = kept
                         meta['text'] = kept
+                        canvas.info['leftover_text'] = rest
+                        canvas.info['leftover_speaker'] = meta.get('speaker', '')
+                        canvas.info['leftover_mode'] = meta.get('mode', 'say')
+                        canvas.info['leftover_character'] = ''
+                        log.warning("ForceFitBalloon split produced leftover; API should continue with remainder")
                 except Exception:
                     log.exception("ForceFitBalloon split failed")
+                    raise
             else:
-                # original: layout failed for non-single balloon => AddLine retry/new panel
-                # here: approximate by shrinking into free rect
-                stt.bbox = Rect(free_rect.left + 5, free_rect.top + 5 + (len(states)-1)*10, min(free_rect.right-5, free_rect.left + 260), min(free_rect.bottom-20, free_rect.top + 90 + (len(states)-1)*10))
-                stt.route_rgn = stt.bbox.copy()
-                stt.placed = True
-                log.warning("Balloon layout failed for non-single balloon; original would retry AddLine/new panel")
+                # Original: LayoutBalloons fails => AddLine retries on a new panel.
+                # Signal failure; do not invent a fake placement.
+                log.warning("Balloon layout failed for non-single balloon; requesting AddLine retry/new panel")
                 canvas.info['layout_failed'] = '1'
+                canvas.info['failed_balloon_index'] = str(len(states)-1)
+                # remove unplaced state so caller can retry with fewer messages
+                states.pop()
+                break
 
     balloons: List[Balloon] = []
     for stt, meta in zip(states, metas):

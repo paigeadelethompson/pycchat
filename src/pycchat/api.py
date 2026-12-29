@@ -57,12 +57,34 @@ class ComicRenderer:
                 hist=self._hist,
                 canvas=_canvas,
             )
-            if not img.info.get('layout_failed'):
-                return img
-            if len(cur) <= 1:
-                return img
-            # retry by moving last message to next panel (caller gets single panel here; render_strip handles multi)
-            cur = cur[:-1]
+            info = getattr(img, 'info', {}) or {}
+            if info.get('layout_failed') == '1' and len(cur) > 1:
+                # retry by moving last message to next panel
+                cur = cur[:-1]
+                continue
+            leftover = info.get('leftover_text')
+            if leftover and len(cur) == 1:
+                # Original would continue on a new panel; render_panel returns one image.
+                # Preserve content by rendering as a 1-col strip.
+                cont = [Message(speaker=cur[0].speaker, text=str(leftover), emotion=cur[0].emotion, character=cur[0].character, action=cur[0].action, mode=cur[0].mode, talk_to=cur[0].talk_to)]
+                strip = self.render_strip([cur[0]] + cont, background=background, panel_size=panel_size, max_messages_per_panel=1, cols=1)
+                return strip.image
+            return img
+        return img
+
+    def _layout_panel_messages(self, msgs: List[Message], *, background=None, panel_size=None, seed_index: int = 0):
+        rng = random.Random(self.seed + seed_index + _messages_seed(msgs))
+        _canvas = self.canvas_class.create(*(panel_size or self.panel_size)) if self.canvas_class else None
+        img = render_panel_image(
+            msgs,
+            self.store,
+            background=background or self.background,
+            panel_size=panel_size or self.panel_size,
+            rng=rng,
+            character_map=self.character_map,
+            hist=self._hist,
+            canvas=_canvas,
+        )
         return img
 
     def render_strip(
@@ -77,43 +99,100 @@ class ComicRenderer:
         bg_color: Tuple[int,int,int] = (255,255,255),
     ) -> Strip:
         msgs = _coerce_messages(messages)
-        panels_msgs = _split_panels(msgs, max_messages_per_panel=max_messages_per_panel)
-        panels: List[Panel] = []
-        i = 0
-        queue = list(panels_msgs)
-        while i < len(queue):
-            pm = queue[i]
-            # AddLine-style layout retry: if non-single layout fails, split panel.
-            cur = list(pm)
-            rendered = None
-            for _ in range(20):
-                rng = random.Random(self.seed + i + _messages_seed(cur))
-                img = render_panel_image(
-                    cur,
-                    self.store,
-                    background=background or self.background,
-                    panel_size=panel_size or self.panel_size,
-                    rng=rng,
-                    character_map=self.character_map,
-                    hist=self._hist,
+        # Expand long messages into continuations (ForceFitBalloon/SplitHeight-style pre-split).
+        expanded: List[Message] = []
+        for m in msgs:
+            parts = _split_text_for_balloon(m.text or "")
+            if len(parts) <= 1:
+                expanded.append(m)
+            else:
+                for i, part in enumerate(parts):
+                    expanded.append(Message(
+                        speaker=m.speaker,
+                        text=part,
+                        emotion=m.emotion,
+                        character=m.character,
+                        action=m.action,
+                        mode=m.mode,
+                        talk_to=m.talk_to,
+                    ))
+
+        # AddLine-style mutable page state (panel.cpp CUnitPanelPage::AddLine).
+        page_panels: List[List[Message]] = []
+        new_panel = True
+
+        def avatar_in_panel(panel: List[Message], speaker: str) -> bool:
+            s = (speaker or "").lower()
+            return any((mm.speaker or "").lower() == s for mm in panel)
+
+        def add_line(msg: Message, *, depth: int = 0) -> None:
+            nonlocal new_panel, page_panels
+            if depth > 40:
+                page_panels.append([msg])
+                new_panel = False
+                return
+            text = msg.text or ""
+            is_break = text.strip() == "<Brk>"
+            is_action = bool(getattr(msg, 'action', False)) or (getattr(msg, 'mode', '') == 'action')
+            if is_action:
+                new_panel = True  # StartNewPanel() for actions, line still added
+            if is_break:
+                new_panel = True
+                return
+
+            p_old = page_panels[-1] if page_panels else []
+            create_new = bool(
+                new_panel
+                or (len(p_old) >= 5)
+                or (len(page_panels) < 2)
+                or avatar_in_panel(p_old, msg.speaker)
+                or (len(p_old) >= max_messages_per_panel and len(p_old) > 0)
+            )
+
+            if create_new or not page_panels:
+                # new panel
+                p_new = [msg]
+                b_replace_last = False
+            else:
+                # clone last panel then append (original clone+replace)
+                p_new = list(p_old) + [msg]
+                b_replace_last = True
+
+            img = self._layout_panel_messages(p_new, background=background, panel_size=panel_size, seed_index=len(page_panels))
+            info = getattr(img, 'info', {}) or {}
+            if info.get('layout_failed') == '1':
+                # Original: delete pNewP; StartNewPanel(); AddLine(...)
+                new_panel = True
+                add_line(msg, depth=depth + 1)
+                return
+
+            if b_replace_last:
+                page_panels[-1] = p_new
+            else:
+                page_panels.append(p_new)
+                new_panel = False
+
+            leftover = info.get('leftover_text')
+            if leftover:
+                cont = Message(
+                    speaker=msg.speaker,
+                    text=str(leftover),
+                    emotion=msg.emotion,
+                    character=msg.character,
+                    action=msg.action,
+                    mode=msg.mode,
+                    talk_to=msg.talk_to,
                 )
-                if not img.info.get('layout_failed') or len(cur) <= 1:
-                    rendered = (cur, img)
-                    break
-                # move last message to a new panel after current
-                overflow = cur[-1]
-                cur = cur[:-1]
-                if i + 1 < len(queue):
-                    queue[i+1] = [overflow] + queue[i+1]
-                else:
-                    queue.append([overflow])
-            if rendered is None:
-                rng = random.Random(self.seed + i + _messages_seed(cur))
-                _canvas = self.canvas_class.create(*(panel_size or self.panel_size)) if self.canvas_class else None
-                img = render_panel_image(cur, self.store, background=background or self.background, panel_size=panel_size or self.panel_size, rng=rng, character_map=self.character_map, hist=self._hist, canvas=_canvas)
-                rendered = (cur, img)
-            panels.append(Panel(image=rendered[1], speakers=[m.speaker for m in rendered[0]]))
-            i += 1
+                add_line(cont, depth=depth + 1)
+
+        for m in expanded:
+            add_line(m)
+
+        panels: List[Panel] = []
+        for i, pm in enumerate(page_panels):
+            # Final render for committed panel (layout already validated; re-render deterministically).
+            img = self._layout_panel_messages(pm, background=background, panel_size=panel_size, seed_index=i)
+            panels.append(Panel(image=img, speakers=[m.speaker for m in pm]))
 
         strip_img = _compose_strip([p.image for p in panels], cols=cols, gap=gap, bg_color=bg_color)
         return Strip(panels=panels, image=strip_img)
@@ -198,15 +277,15 @@ def _split_text_for_balloon(text: str, max_chars: int = 180) -> List[str]:
 def _split_panels(messages: List[Message], max_messages_per_panel: int = 2) -> List[List[Message]]:
     """Panel breaking rules ported from CUnitPanelPage::AddLine (panel.cpp).
 
-    - BM_ACTION forces a new panel before adding.
-    - <Brk> forces a new panel.
-    - New panel when: current panel is marked new/empty, OR has >= 5 elements,
-      OR fewer than 2 panels exist so far (bootstrap), OR the speaker is already in the panel.
-    - Otherwise append to the current panel.
+    Original decision (AddLine):
+      - if uModes == BM_ACTION: StartNewPanel()  (force new panel for boxes; line still added)
+      - if "<Brk>": StartNewPanel(); return TRUE  (no balloon)
+      - new panel when: m_newPanel || oldPanel.elements >= 5 || panels.count < 2 || AvatarInPanel(uID)
+        else clone last panel and replace it (append-in-place equivalent here)
     """
     if not messages:
         return []
-    # Expand long messages into continuations (simplified ForceFitBalloon/SplitHeight)
+    # Expand long messages into continuations (ForceFitBalloon/SplitHeight-style pre-split).
     expanded: List[Message] = []
     for m in messages:
         parts = _split_text_for_balloon(m.text or "")
@@ -224,42 +303,47 @@ def _split_panels(messages: List[Message], max_messages_per_panel: int = 2) -> L
                     talk_to=m.talk_to,
                 ))
     messages = expanded
+
     out: List[List[Message]] = []
     cur: List[Message] = []
     cur_speakers: set[str] = set()
+    new_panel = True  # original starts with m_newPanel true
+
     for m in messages:
         text = m.text or ""
         is_break = text.strip() == "<Brk>"
-        is_action = bool(m.action)
+        is_action = bool(getattr(m, 'action', False)) or (getattr(m, 'mode', '') == 'action')
         speaker = (m.speaker or "").lower()
 
+        if is_action:
+            # Original: StartNewPanel() then continue adding the action line.
+            new_panel = True
         if is_break:
+            # Original: StartNewPanel(); return TRUE
+            new_panel = True
             if cur:
                 out.append(cur)
                 cur = []
                 cur_speakers = set()
-            # break itself doesn't add a balloon (matches original)
             continue
 
-        if is_action and cur:
+        # Original condition for creating new panel vs cloning/replacing last.
+        create_new = bool(
+            new_panel
+            or (len(cur) >= 5)
+            or (len(out) + (1 if cur else 0) < 2)  # m_panels.GetCount() < 2
+            or (speaker in cur_speakers)  # AvatarInPanel(uID)
+            or (len(cur) >= max_messages_per_panel and cur)  # API cap (non-original; keeps default behavior bounded)
+        )
+        if create_new and cur:
             out.append(cur)
             cur = []
             cur_speakers = set()
+            new_panel = False
 
-        start_new = False
+        # "new panel" case means start fresh; clone-replace means append to existing cur.
         if not cur:
-            start_new = True
-        elif len(cur) >= 5:
-            start_new = True
-        elif speaker in cur_speakers:
-            start_new = True
-        elif len(cur) >= max_messages_per_panel:
-            start_new = True
-
-        if start_new and cur:
-            out.append(cur)
-            cur = []
-            cur_speakers = set()
+            new_panel = False
 
         cur.append(m)
         cur_speakers.add(speaker)

@@ -12,6 +12,10 @@ original algorithm.
 
 from __future__ import annotations
 
+# GDI-SPECIFIC (original drawing): original Comic Chat drew this geometry with Win32 GDI paths/pens
+# (BeginPath/StrokeAndFillPath, nimbus/dashed pens). This file ports geometry/math; rasterization
+# is performed by the canvas backend (PIL by default), not GDI.
+
 import math
 import random
 from dataclasses import dataclass

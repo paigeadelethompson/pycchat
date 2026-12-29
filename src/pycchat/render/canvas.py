@@ -31,7 +31,11 @@ class PILCanvas:
         kwargs = dict(fill=fill, width=width)
         if joint is not None:
             kwargs['joint'] = joint
-        self.draw.line(list(xy), **kwargs)
+        try:
+            self.draw.line(list(xy), **kwargs)
+        except TypeError:
+            kwargs.pop('joint', None)
+            self.draw.line(list(xy), **kwargs)
 
     def polygon(self, points: Sequence[Point], *, fill: Color | None = None, outline: Color | None = None) -> None:
         # PIL draw.polygon supports fill+outline

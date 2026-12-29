@@ -224,77 +224,185 @@ class _Reader:
 
 
 def _decode_bmp_bytes(bmp_bytes: bytes) -> Image.Image:
-    """Decode a BMP/DIB byte blob into a PIL RGBA image."""
-    # Most AVB images store a full BMP file (BITMAPFILEHEADER + ...) as the blob.
-    bio = io.BytesIO(bmp_bytes)
-    try:
-        img = Image.open(bio)
-        img.load()
-        return img.convert('RGBA')
-    except Exception:
-        pass
-    # Fallback: try as raw DIB (BITMAPINFOHEADER at start)
+    """Decode a BMP/DIB byte blob (faithful DIB path; no silent fallback)."""
+    if bmp_bytes[:2] == b'BM':
+        return _decode_raw_dib(bmp_bytes).convert('RGBA')
+    # Raw DIB blob
     return _decode_raw_dib(bmp_bytes).convert('RGBA')
 
 
-def _decode_raw_dib(data: bytes) -> Image.Image:
-    """Minimal DIB decoder (BITMAPINFOHEADER-based), fallback path."""
-    if len(data) < 40:
+def _decode_rle8(bits: bytes, width: int, height: int) -> bytes:
+    # BI_RLE8 expansion to uncompressed 8bpp rows (row_size padded to 4).
+    row_size = ((width * 8 + 31) // 32) * 4
+    out = bytearray(row_size * height)
+    x = 0
+    y = 0  # bottom-up row index
+    i = 0
+    def _set(px, py, val):
+        if 0 <= px < width and 0 <= py < height:
+            out[py * row_size + px] = val
+    while i + 1 <= len(bits) and y < height:
+        b0 = bits[i]; b1 = bits[i+1] if i+1 < len(bits) else 0; i += 2
+        if b0 != 0:
+            count = b0
+            val = b1
+            for _ in range(count):
+                if x < width:
+                    _set(x, y, val)
+                x += 1
+        else:
+            if b1 == 0:  # end of line
+                x = 0; y += 1
+            elif b1 == 1:  # end of bitmap
+                break
+            elif b1 == 2:  # delta
+                if i + 1 > len(bits):
+                    break
+                dx = bits[i]; dy = bits[i+1]; i += 2
+                x += dx; y += dy
+            else:  # absolute mode
+                count = b1
+                for k in range(count):
+                    if i >= len(bits):
+                        break
+                    val = bits[i]; i += 1
+                    if x < width:
+                        _set(x, y, val)
+                    x += 1
+                if count % 2 == 1 and i < len(bits):
+                    i += 1  # pad byte
+    return bytes(out)
+
+
+def _decode_rle4(bits: bytes, width: int, height: int) -> bytes:
+    row_size = ((width * 4 + 31) // 32) * 4
+    out = bytearray(row_size * height)
+    x = 0
+    y = 0
+    i = 0
+    def _set(px, py, val):
+        if 0 <= px < width and 0 <= py < height:
+            off = py * row_size + (px // 2)
+            if px % 2 == 0:
+                out[off] = (out[off] & 0x0F) | ((val & 0x0F) << 4)
+            else:
+                out[off] = (out[off] & 0xF0) | (val & 0x0F)
+    while i + 1 <= len(bits) and y < height:
+        b0 = bits[i]; b1 = bits[i+1] if i+1 < len(bits) else 0; i += 2
+        if b0 != 0:
+            count = b0
+            for n in range(count):
+                val = ((b1 >> 4) & 0x0F) if (n % 2 == 0) else (b1 & 0x0F)
+                if x < width:
+                    _set(x, y, val)
+                x += 1
+        else:
+            if b1 == 0:
+                x = 0; y += 1
+            elif b1 == 1:
+                break
+            elif b1 == 2:
+                if i + 1 > len(bits):
+                    break
+                dx = bits[i]; dy = bits[i+1]; i += 2
+                x += dx; y += dy
+            else:
+                count = b1
+                bytes_needed = (count + 1) // 2
+                for n in range(count):
+                    byte_index = n // 2
+                    if i + byte_index >= len(bits):
+                        break
+                    byte = bits[i + byte_index]
+                    val = ((byte >> 4) & 0x0F) if (n % 2 == 0) else (byte & 0x0F)
+                    if x < width:
+                        _set(x, y, val)
+                    x += 1
+                i += bytes_needed
+                if bytes_needed % 2 == 1 and i < len(bits):
+                    i += 1
+    return bytes(out)
+
+
+def _decode_dib_core_or_info(data: bytes, *, bits_offset: int | None = None) -> Image.Image:
+    """Faithful-ish DIB decode (BITMAPINFOHEADER/CORE), including RLE8/RLE4 expansion."""
+    if len(data) < 12:
         raise ValueError("DIB too small")
     hdr_size = struct.unpack_from('<I', data, 0)[0]
-    if hdr_size < 40:
-        raise ValueError("Unsupported DIB header")
-    width = struct.unpack_from('<i', data, 4)[0]
-    height_raw = struct.unpack_from('<i', data, 8)[0]
-    planes = struct.unpack_from('<H', data, 12)[0]
-    bpp = struct.unpack_from('<H', data, 14)[0]
-    compression = struct.unpack_from('<I', data, 16)[0]
-    clr_used = struct.unpack_from('<I', data, 32)[0]
-    height = abs(height_raw)
-    top_down = height_raw < 0
-    # color table
+    if hdr_size == 12:
+        # BITMAPCOREHEADER
+        width = struct.unpack_from('<h', data, 4)[0]
+        height_raw = struct.unpack_from('<h', data, 6)[0]
+        planes = struct.unpack_from('<H', data, 8)[0]
+        bpp = struct.unpack_from('<H', data, 10)[0]
+        compression = 0  # BI_RGB
+        clr_used = 0
+    elif hdr_size >= 40:
+        width = struct.unpack_from('<i', data, 4)[0]
+        height_raw = struct.unpack_from('<i', data, 8)[0]
+        planes = struct.unpack_from('<H', data, 12)[0]
+        bpp = struct.unpack_from('<H', data, 14)[0]
+        compression = struct.unpack_from('<I', data, 16)[0]
+        clr_used = struct.unpack_from('<I', data, 32)[0] if len(data) >= 36 else 0
+    else:
+        raise ValueError(f"Unsupported DIB header size: {hdr_size}")
+
+    if bpp == 0:
+        raise ValueError("Invalid bpp 0")
+    height = abs(int(height_raw))
+    top_down = int(height_raw) < 0
+
     if clr_used == 0 and bpp <= 8:
         clr_used = 1 << bpp
     palette_off = hdr_size
-    palette = []
-    for i in range(clr_used):
-        off = palette_off + i * 4
-        if off + 4 <= len(data):
-            b, g, r, a = data[off:off+4]
-            palette.append((r, g, b, 255))
-    bits_off = palette_off + clr_used * 4
-    # if file header was included (some blobs), detect 'BM'
-    if data[:2] == b'BM' and len(data) >= 14:
-        bits_off = struct.unpack_from('<I', data, 10)[0]
-        # parse header after file header
-        # but in this case PIL should have handled it; just in case:
-        hdr2 = 14
-        hdr_size = struct.unpack_from('<I', data, hdr2)[0]
-        width = struct.unpack_from('<i', data, hdr2+4)[0]
-        height_raw = struct.unpack_from('<i', data, hdr2+8)[0]
-        bpp = struct.unpack_from('<H', data, hdr2+14)[0]
-        compression = struct.unpack_from('<I', data, hdr2+16)[0]
-        clr_used = struct.unpack_from('<I', data, hdr2+32)[0]
-        height = abs(height_raw)
-        top_down = height_raw < 0
-        if clr_used == 0 and bpp <= 8:
-            clr_used = 1 << bpp
-        palette_off = hdr2 + hdr_size
-        palette = []
+    palette: List[Tuple[int,int,int,int]] = []
+    if hdr_size == 12:
+        # RGBTRIPLE entries
+        for i in range(clr_used):
+            off = palette_off + i * 3
+            if off + 3 <= len(data):
+                b, g, r = data[off:off+3]
+                palette.append((r, g, b, 255))
+        colors_bytes = clr_used * 3
+    else:
         for i in range(clr_used):
             off = palette_off + i * 4
             if off + 4 <= len(data):
-                b, g, r, a = data[off:off+4]
+                b, g, r, _a = data[off:off+4]
                 palette.append((r, g, b, 255))
+        colors_bytes = clr_used * 4
+
+    # Determine bits offset.
+    if bits_offset is None:
+        bits_offset = palette_off + colors_bytes
+    bits = data[bits_offset:]
     row_size = ((width * bpp + 31) // 32) * 4
+
+    # Convert RLE to uncompressed rows (bottom-up) like original draw path expects non-RLE.
+    if compression == 1:  # BI_RLE8
+        if bpp != 8:
+            raise ValueError("BI_RLE8 but bpp != 8")
+        bits = _decode_rle8(bits, width, height)
+        compression = 0
+        top_down = False
+    elif compression == 2:  # BI_RLE4
+        if bpp != 4:
+            raise ValueError("BI_RLE4 but bpp != 4")
+        bits = _decode_rle4(bits, width, height)
+        compression = 0
+        top_down = False
+    elif compression not in (0,):
+        # BI_BITFIELDS and others not expected in these assets.
+        raise ValueError(f"Unsupported DIB compression: {compression}")
+
     if bpp == 8:
         img = Image.new('RGBA', (width, height))
         pixels = img.load()
         for row in range(height):
             src_row = row if top_down else (height - 1 - row)
             for col in range(width):
-                off = bits_off + src_row * row_size + col
-                idx = data[off] if off < len(data) else 0
+                off = src_row * row_size + col
+                idx = bits[off] if off < len(bits) else 0
                 pixels[col, row] = palette[idx] if idx < len(palette) else (idx, idx, idx, 255)
         return img
     if bpp == 4:
@@ -303,22 +411,51 @@ def _decode_raw_dib(data: bytes) -> Image.Image:
         for row in range(height):
             src_row = row if top_down else (height - 1 - row)
             for col in range(width):
-                off = bits_off + src_row * row_size + col // 2
-                byte = data[off] if off < len(data) else 0
+                off = src_row * row_size + col // 2
+                byte = bits[off] if off < len(bits) else 0
                 idx = (byte >> 4) if (col % 2 == 0) else (byte & 0x0F)
                 pixels[col, row] = palette[idx] if idx < len(palette) else (idx*17, idx*17, idx*17, 255)
         return img
+    if bpp == 1:
+        colors = palette if len(palette) >= 2 else [(0,0,0,255),(255,255,255,255)]
+        img = Image.new('RGBA', (width, height))
+        pixels = img.load()
+        for row in range(height):
+            src_row = row if top_down else (height - 1 - row)
+            for col in range(width):
+                off = src_row * row_size + col // 8
+                byte = bits[off] if off < len(bits) else 0
+                bit = (byte >> (7 - (col % 8))) & 1
+                pixels[col, row] = colors[bit] if bit < len(colors) else (255,255,255,255)
+        return img
     if bpp == 24:
-        img = Image.frombytes('BGR', (width, height), data[bits_off:bits_off + row_size * height], 'raw', 'BGR', row_size, -1 if not top_down else 1)
+        raw = bytearray(width * height * 3)
+        for row in range(height):
+            src_row = row if top_down else (height - 1 - row)
+            src_off = src_row * row_size
+            dst_off = row * width * 3
+            raw[dst_off:dst_off+width*3] = bits[src_off:src_off+width*3]
+        img = Image.frombytes('RGB', (width, height), bytes(raw), 'raw', 'BGR')
         return img.convert('RGBA')
     if bpp == 32:
-        img = Image.frombytes('BGRA', (width, height), data[bits_off:bits_off + row_size * height], 'raw', 'BGRA', row_size, -1 if not top_down else 1)
-        return img.convert('RGBA')
-    # Fallback: let Pillow try
-    bio = io.BytesIO(data)
-    img = Image.open(bio)
-    img.load()
-    return img.convert('RGBA')
+        raw = bytearray(width * height * 4)
+        for row in range(height):
+            src_row = row if top_down else (height - 1 - row)
+            src_off = src_row * row_size
+            dst_off = row * width * 4
+            raw[dst_off:dst_off+width*4] = bits[src_off:src_off+width*4]
+        img = Image.frombytes('RGBA', (width, height), bytes(raw), 'raw', 'BGRA')
+        return img
+    raise ValueError(f"Unsupported DIB bpp: {bpp}")
+
+
+def _decode_raw_dib(data: bytes) -> Image.Image:
+    """DIB decode (BITMAPINFOHEADER/CORE) with RLE expansion (ConvertToNonRLE equivalent)."""
+    # If a BMP file header is present, respect bfOffBits.
+    if data[:2] == b'BM' and len(data) >= 14:
+        bf_off_bits = struct.unpack_from('<I', data, 10)[0]
+        return _decode_dib_core_or_info(data[14:], bits_offset=max(0, bf_off_bits - 14))
+    return _decode_dib_core_or_info(data)
 
 
 def _read_compressed_buffer(r: _Reader) -> bytes:
@@ -460,8 +597,7 @@ def _load_zlib_image(r: _Reader, palette_type: int, global_palette: List[Tuple[i
         img = Image.frombytes('RGBA', (width, height), bytes(raw), 'raw', 'BGRA')
         return img
     else:
-        # Unsupported bpp; try to make a grayscale placeholder
-        return Image.new('RGBA', (width, height), (255, 0, 255, 128))
+        raise ValueError(f"Unsupported DIB bpp in zlib image: {bpp}")
 
 
 def _load_dib_image(r: _Reader) -> Optional[Image.Image]:
@@ -469,20 +605,14 @@ def _load_dib_image(r: _Reader) -> Optional[Image.Image]:
     start = r.tell()
     filehdr = r.read(14)
     if filehdr[:2] != b'BM':
-        # maybe it's a raw DIB without file header, or a compressed buffer
+        # Raw DIB (no BITMAPFILEHEADER) - decode from offset.
         r.seek(start)
-        # try compressed buffer containing BMP
-        try:
-            bmp_bytes = _read_compressed_buffer(r)
-            if bmp_bytes[:2] == b'BM':
-                return _decode_bmp_bytes(bmp_bytes)
-            return _decode_raw_dib(bmp_bytes)
-        except Exception:
-            r.seek(start)
-            data = r.read()
-            return _decode_raw_dib(data)
+        data = r.read()
+        return _decode_raw_dib(data)
     bf_size = struct.unpack_from('<I', filehdr, 2)[0]
-    rest = r.read(max(0, bf_size - 14))
+    if bf_size < 14:
+        raise ValueError(f"Invalid BMP bfSize: {bf_size}")
+    rest = r.read(bf_size - 14)
     return _decode_bmp_bytes(filehdr + rest)
 
 
@@ -490,88 +620,61 @@ def _load_pose_image(r: _Reader, offset: int, fmt: int, palette_type: int, globa
     if offset == 0:
         return None
     r.seek(offset)
-    img = None
-    errors: list[tuple[str, Exception]] = []
     if fmt == AIF_LZDEFLATE:
-        # Two real-world layouts exist:
-        # 1) CAvatarFileZlibImage layout (v2/backdrops): [local palette tag?] + BITMAPINFOHEADER + compressed pixel bits
+        # Detect layout deterministically (no fallback guessing).
+        # 1) CAvatarFileZlibImage layout: [local palette tag?] + BITMAPINFOHEADER size + header + compressed pixel bits
         # 2) Compressed BMP blob: (uncomp_size, comp_size, zlib(BMP file bytes))
-        try_order = ['zlib_image', 'compressed_bmp']
         peek = r.read(4)
         r.seek(offset)
         v0 = struct.unpack_from('<H', peek, 0)[0]
         v1 = struct.unpack_from('<I', peek, 0)[0]
         if v0 == AK_COLORPALETTE or v1 in (40, 108, 124):
-            try_order = ['zlib_image', 'compressed_bmp']
-        else:
-            try_order = ['compressed_bmp', 'zlib_image']
-        for mode in try_order:
-            try:
-                r.seek(offset)
-                if mode == 'zlib_image':
-                    img = _load_zlib_image(r, palette_type, global_palette)
-                else:
-                    bmp_bytes = _read_compressed_buffer(r)
-                    img = _decode_bmp_bytes(bmp_bytes)
-                if img is not None:
-                    return _postprocess_image(img, palette_type)
-            except Exception as e:
-                log.debug("LZDEFLATE decode attempt failed (mode=%s offset=%s fmt=%s pal=%s): %s", mode, offset, fmt, palette_type, e)
-                errors.append((mode, e))
-                img = None
-        if img is None:
-            raise ValueError(f"Failed to decode LZDEFLATE image at offset {offset} (palette_type={palette_type}): {errors!r}")
+            img = _load_zlib_image(r, palette_type, global_palette)
+            return _postprocess_image(img, palette_type) if img is not None else None
+        # Compressed BMP blob layout
+        bmp_bytes = _read_compressed_buffer(r)
+        img = _decode_bmp_bytes(bmp_bytes)
+        return _postprocess_image(img, palette_type) if img is not None else None
     elif fmt == AIF_DIB:
-        try:
-            img = _load_dib_image(r)
-        except Exception as e:
-            raise ValueError(f"Failed to decode DIB image at offset {offset}: {e}") from e
+        img = _load_dib_image(r)
+        return _postprocess_image(img, palette_type) if img is not None else None
     else:
-        try:
-            bmp_bytes = _read_compressed_buffer(r)
-            img = _decode_bmp_bytes(bmp_bytes)
-        except Exception as e:
-            raise ValueError(f"Failed to decode image (fmt={fmt}) at offset {offset}: {e}") from e
-    if img is None:
-        raise ValueError(f"Decoded image is None at offset {offset} (fmt={fmt}, palette_type={palette_type})")
-    return _postprocess_image(img, palette_type)
+        # Unknown format: treat as compressed buffer containing DIB/BMP bytes.
+        bmp_bytes = _read_compressed_buffer(r)
+        img = _decode_bmp_bytes(bmp_bytes)
+        return _postprocess_image(img, palette_type) if img is not None else None
 
 
 def _postprocess_image(img: Image.Image, palette_type: int) -> Image.Image:
-    if palette_type == AIP_MASKEDMONO:
-        return _maskedmono_to_rgba(img)
-    if palette_type == AIP_DUALMASK:
-        return _dualmask_to_rgba(img)
-    return img.convert('RGBA')
-
-
-def _maskedmono_to_rgba(img: Image.Image) -> Image.Image:
-    # Heuristic conversion: map near-white->opaque white, near-black->opaque black, others transparent.
-    # Original 2bpp mapping: 00=blank,01=aura,10=black,11=white.
     rgba = img.convert('RGBA')
-    px = rgba.load()
-    w, h = rgba.size
-    out = Image.new('RGBA', (w, h), (0, 0, 0, 0))
-    op = out.load()
-    for y in range(h):
-        for x in range(w):
-            r,g,b,a = px[x,y]
-            lum = (r+g+b)//3
-            # if palette gave us distinct values, preserve; common case white/black/magenta-ish
-            if a == 0:
-                op[x,y] = (0,0,0,0)
-            elif lum > 200:
-                op[x,y] = (255,255,255,255)
-            elif lum < 60:
-                op[x,y] = (0,0,0,255)
-            else:
-                # aura / mid tone -> semi-transparent
-                op[x,y] = (r,g,b,200)
-    return out
-
-
-def _dualmask_to_rgba(img: Image.Image) -> Image.Image:
-    return img.convert('RGBA')
+    if palette_type == AIP_MASKEDMONO:
+        # Original masked mono uses a 4-color palette (see avbfile.cpp MaskedMonoPalette).
+        # Map mask/blank colors to transparency for composition; keep drawing colors opaque.
+        px = rgba.load()
+        w,h = rgba.size
+        out = Image.new('RGBA',(w,h),(0,0,0,0))
+        op = out.load()
+        for y in range(h):
+            for x in range(w):
+                r,g,b,a = px[x,y]
+                if (r,g,b) == (255,255,255):
+                    op[x,y] = (255,255,255,255)  # white
+                elif (r,g,b) == (0,0,0):
+                    op[x,y] = (0,0,0,255)        # black
+                elif (r,g,b) == (128,0,0):
+                    # aura/mask color in original palette
+                    op[x,y] = (0,0,0,0)
+                elif (r,g,b) == (0,0,128):
+                    # mask color in original palette
+                    op[x,y] = (0,0,0,0)
+                else:
+                    # preserve unexpected colors
+                    op[x,y] = (r,g,b,a)
+        return out
+    if palette_type == AIP_DUALMASK:
+        # Dual-mask: keep alpha from decoded values where possible.
+        return rgba
+    return rgba
 
 
 def _read_palette(r: _Reader) -> List[Tuple[int, int, int, int]]:

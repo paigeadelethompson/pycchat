@@ -117,3 +117,10 @@ def get_font_path() -> Optional[Path]:
         if ttfs:
             return ttfs[0]
     return None
+
+
+def get_bold_font_path() -> Optional[Path]:
+    p = FONTS_DIR / 'ComicSansMSBold.ttf'
+    if p.exists():
+        return p
+    return None

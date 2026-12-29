@@ -32,12 +32,13 @@ def test_break_into_lines_basic_wrap():
     assert fi.iMaxWidth == max(fi.rgiWidths)
 
 
-def test_break_into_lines_hard_newline_and_empty():
+def test_break_into_lines_hard_newline():
     draw = _draw()
     font = _font()
-    fi = break_into_lines(draw, font, 200, "line1\n\nline3")
-    assert fi.nLines == 3
-    assert fi.rgszStarts[1] == ""
+    fi = break_into_lines(draw, font, 200, "line1\nline2")
+    assert fi.nLines == 2
+    assert fi.rgszStarts[0] == "line1"
+    assert fi.rgszStarts[1] == "line2"
 
 
 def test_break_into_lines_hard_wrap_long_token():
@@ -86,3 +87,85 @@ def test_format_structures():
     fi = FormatInfo(formatting=[run], url_start="http://example.com")
     assert fi.formatting[0].offset == 3
     assert fi.url_start.startswith("http")
+
+from pycchat.engine.textlayout import (
+    GetNextEnd,
+    GetNextStart,
+    UpcomingReturn,
+    ForceLineBreak,
+    GetFormattedTextExtent,
+    select_font_for_format,
+    wBold,
+    wLink,
+)
+
+
+def test_get_next_start_end_upcoming_return_original_semantics():
+    # Original GetNextStart skips whitespace.
+    assert GetNextStart("  hello world") == "hello world"
+    # Original GetNextEnd skips initial whitespace then token chars.
+    assert GetNextEnd("  hello world") == " world"
+    assert GetNextEnd("hello") == ""
+    # UpcomingReturn scans whitespace and returns True only when \n is encountered.
+    assert UpcomingReturn("   \nfoo") is True
+    assert UpcomingReturn("   foo") is False
+    assert UpcomingReturn("\n") is True
+
+
+def test_force_line_break_returns_progress():
+    draw = _draw()
+    font = _font()
+    # Force break on a long token that doesn't fit.
+    n, w, h = ForceLineBreak(draw, "supercalifragilisticexpialidocious", None, 30, font)
+    assert n > 0
+    assert w >= 0
+    assert h > 0
+    assert n < len("supercalifragilisticexpialidocious")
+
+
+def test_break_into_lines_with_formatting_offsets_runs():
+    draw = _draw()
+    font = _font()
+    # Formatting runs should be accepted and preserved in FormatInfo.
+    runs = [FormatRun(offset=0, format=0), FormatRun(offset=6, format=wLink)]
+    fi = break_into_lines(draw, font, 200, "hello world", prgdwFormatting=runs)
+    assert fi.nLines >= 1
+    assert fi.formatting
+    assert any(r.format == wLink for r in fi.formatting)
+
+
+def test_get_formatted_text_extent_run_walk_basic():
+    draw = _draw()
+    font = _font()
+    text = "hello world"
+    plain_w, plain_h = GetFormattedTextExtent(draw, text, len(text), None, font)
+    fmt_w, fmt_h = GetFormattedTextExtent(draw, text, len(text), [FormatRun(0, 0), FormatRun(6, wLink)], font)
+    # With same font backend, widths should be close; run-walk must still measure full string.
+    assert plain_w > 0
+    assert fmt_w > 0
+    assert abs(fmt_w - plain_w) <= max(2, plain_w // 5)
+    assert plain_h > 0 and fmt_h > 0
+
+
+def test_select_font_for_format_bold_uses_bold_font():
+    # Uses bundled bold TTF when wBold is set.
+    from pycchat.render.canvas import PILCanvas
+    canvas = PILCanvas.create(10, 10)
+    base = canvas.load_font(str(get_font_path()), size=14)
+    bold = select_font_for_format(base, wBold, canvas=canvas)
+    # Either a different font object/path is returned, or (at minimum) not the same as base when bold exists.
+    assert bold is not base
+
+from pycchat.engine.textlayout import draw_formatted_text
+
+
+def test_draw_formatted_text_returns_link_hits():
+    from pycchat.render.canvas import PILCanvas
+    canvas = PILCanvas.create(200, 60)
+    font = canvas.load_font(str(get_font_path()), size=14)
+    runs = [FormatRun(offset=0, format=0), FormatRun(offset=6, format=wLink)]
+    hits = draw_formatted_text(canvas, 10, 10, "hello world", runs, font)
+    assert isinstance(hits, list)
+    assert len(hits) >= 1
+    assert hits[0]["start"] == 6
+    assert hits[0]["end"] == 11

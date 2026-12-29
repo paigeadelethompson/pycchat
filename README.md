@@ -164,5 +164,7 @@ PYTHONPATH=src python3 -m pytest -q
 
 ## Notes
 
-- This project includes Comic Chat asset files and a Comic Sans font file in `src/pycchat/data/` for rendering compatibility.
-- Rendering behavior is being ported to match the original Comic Chat source as closely as possible.
+- This project includes Comic Chat asset files and Comic Sans font files (`ComicSansMS.ttf`, `ComicSansMSBold.ttf`) in `src/pycchat/data/` for rendering compatibility.
+- Rendering behavior is ported from the original Comic Chat source (`/home/comic-chat` v2.5-beta-1 reference) and uses NT5 GDI source as reference for text/font semantics where applicable.
+- AVB/BGB parsing follows original structures (including DIB/CORE header handling and RLE8/RLE4 expansion); masked-mono mask colors are mapped deterministically.
+- This is still not a complete/pixel-identical reproduction of original Win32 GDI/MFC rendering; coverage is source-shaped tests, not original golden-output parity.
