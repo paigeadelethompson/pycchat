@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pycchat"
+version = "0.1.0"
+description = "Python library for rendering Comic Chat-style comics from chat messages (based on original Microsoft Comic Chat source and the SIGGRAPH 1996 Comic Chat paper)."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "pycchat contributors" }]
+dependencies = [
+  "Pillow>=10.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0",
+]
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+pycchat = [
+  "data/avatars/*.avb",
+  "data/backgrounds/*.bgb",
+  "data/fonts/*.ttf",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
