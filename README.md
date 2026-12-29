@@ -127,9 +127,13 @@ Run tests:
 PYTHONPATH=src python3 -m pytest -q
 ```
 
-## Notes
+## Bundled assets
 
-- Bundled data in `src/pycchat/data/`: 31 avatar `.avb` files, 9 background `.bgb` files, and Comic Sans fonts (`ComicSansMS.ttf`, `ComicSansMSBold.ttf`).
+- **Avatars (31):** anna, armando, bolo, buck, connor, cro, dan, denise, glenda, hugh, jordan, kevin, kirby, kwensa, lance, lynnea, margaret, maynard, mike, pedagog, rainbow, rebecca, sage, scotty, susan, tiki, tongtyed, tux, veronica, waf, xeno
+- **Backgrounds (9):** buckroom, clouds, den, field, pastoral, room, space, volcano, yellow
+- **Fonts:** `ComicSansMS.ttf`, `ComicSansMSBold.ttf`
+
+## Notes
 - AVB/BGB parsing follows original structures (DIB/CORE headers, RLE8/RLE4 expansion, zlib image/compressed-blob layouts, palette handling). Masked-mono mask colors are mapped deterministically.
 - Layout/rendering is source-ported from Comic Chat v2.5-beta-1 (text breaking/balloon/woodring/panel rules) with Pillow/FreeType as the drawing backend.
 - Not a complete pixel-identical reproduction of original Win32 GDI/MFC rendering. Tests are source-shaped/deterministic; there is no original golden-output parity harness.
