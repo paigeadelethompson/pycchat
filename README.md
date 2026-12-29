@@ -102,50 +102,14 @@ The default backend is `PILCanvas`, which renders to a Pillow image (same as the
 You can provide a custom canvas class to change the output format. For best accuracy, keep the same drawing/compositing and only change `result()`.
 
 ```python
-# (not tested for example only)
 from pycchat import ComicRenderer, PILCanvas
 
-def rgba_to_ansi_halfblocks(img, *, width=None):
-    """Encode a PIL RGBA/RGB image to ANSI (▀ half-block pixels)."""
-    img = img.convert("RGBA")
-    if width and width != img.size[0]:
-        h = max(1, int(img.size[1] * (width / img.size[0])))
-        img = img.resize((width, h))
-
-    w, h = img.size
-    px = img.load()
-    out = []
-
-    def fg(r, g, b):
-        return f"\x1b[38;2;{r};{g};{b}m"
-    def bg(r, g, b):
-        return f"\x1b[48;2;{r};{g};{b}m"
-
-    for y in range(0, h, 2):
-        row = []
-        for x in range(w):
-            r1, g1, b1, a1 = px[x, y]
-            if y + 1 < h:
-                r2, g2, b2, a2 = px[x, y + 1]
-            else:
-                r2, g2, b2, a2 = (0, 0, 0, 255)
-
-            r1, g1, b1 = (r1 * a1 // 255, g1 * a1 // 255, b1 * a1 // 255)
-            r2, g2, b2 = (r2 * a2 // 255, g2 * a2 // 255, b2 * a2 // 255)
-
-            row.append(f"{fg(r1,g1,b1)}{bg(r2,g2,b2)}▀")
-        out.append("".join(row) + "\x1b[0m")
-    return "\n".join(out)
-
-
 class ANSICanvas(PILCanvas):
-    def __init__(self, width, height, color=(255, 255, 255, 255), *, ansi_width=80):
-        super().__init__(width, height, color)
-        self.ansi_width = ansi_width
+    """Example: reuse PIL drawing, return ANSI text instead of an image."""
 
     def result(self):
-        return rgba_to_ansi_halfblocks(self.image, width=self.ansi_width)
-
+        # Convert self.image (PIL RGBA) to ANSI text here.
+        return "<ansi output>"
 
 renderer = ComicRenderer(canvas_class=ANSICanvas, panel_size=(320, 240))
 ansi = renderer.render_panel([
