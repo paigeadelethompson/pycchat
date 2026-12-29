@@ -2,10 +2,11 @@
 
 `pycchat` is a Python library for rendering Microsoft Comic Chat–style comic panels from chat messages.
 
-It uses the original Comic Chat avatar/background assets (`.avb`/`.bgb`) and ports key layout/rendering behavior from the original Microsoft Comic Chat source.
+It uses the original Comic Chat avatar/background assets (`.avb`/`.bgb`) and ports rendering/layout behavior from the original Microsoft Comic Chat source.
 
 - Source reference: https://github.com/microsoft/comic-chat
 - Paper: *Comic Chat* (Kurlander, Skelly, Salesin, SIGGRAPH 1996) https://grail.cs.washington.edu/wp-content/uploads/2015/08/comics.pdf
+- NT5 GDI source used as reference for text/font semantics (where applicable)
 
 This library renders images (no UI, no bot).
 
@@ -164,7 +165,7 @@ PYTHONPATH=src python3 -m pytest -q
 
 ## Notes
 
-- This project includes Comic Chat asset files and Comic Sans font files (`ComicSansMS.ttf`, `ComicSansMSBold.ttf`) in `src/pycchat/data/` for rendering compatibility.
-- Rendering behavior is ported from the original Comic Chat source (`/home/comic-chat` v2.5-beta-1 reference) and uses NT5 GDI source as reference for text/font semantics where applicable.
-- AVB/BGB parsing follows original structures (including DIB/CORE header handling and RLE8/RLE4 expansion); masked-mono mask colors are mapped deterministically.
-- This is still not a complete/pixel-identical reproduction of original Win32 GDI/MFC rendering; coverage is source-shaped tests, not original golden-output parity.
+- Bundled data in `src/pycchat/data/`: 31 avatar `.avb` files, 9 background `.bgb` files, and Comic Sans fonts (`ComicSansMS.ttf`, `ComicSansMSBold.ttf`).
+- AVB/BGB parsing follows original structures (DIB/CORE headers, RLE8/RLE4 expansion, zlib image/compressed-blob layouts, palette handling). Masked-mono mask colors are mapped deterministically.
+- Layout/rendering is source-ported from Comic Chat v2.5-beta-1 (text breaking/balloon/woodring/panel rules) with Pillow/FreeType as the drawing backend.
+- Not a complete pixel-identical reproduction of original Win32 GDI/MFC rendering. Tests are source-shaped/deterministic; there is no original golden-output parity harness.
